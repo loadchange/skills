@@ -205,11 +205,19 @@ def run_text(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
 
 
 def crew_home() -> Path:
+    """crew's data directory, created on first use (it is also handed to
+    agents as a working directory, and a missing one fails to spawn)."""
     if os.environ.get("CREW_HOME"):
-        return Path(os.environ["CREW_HOME"]).expanduser()
-    if IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "crew"
-    return Path.home() / ".cache" / "crew"
+        home = Path(os.environ["CREW_HOME"]).expanduser()
+    elif IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
+        home = Path(os.environ["LOCALAPPDATA"]) / "crew"
+    else:
+        home = Path.home() / ".cache" / "crew"
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        die(f"cannot create crew's data directory {home}: {e} (set CREW_HOME to a writable directory)")
+    return home
 
 
 def lead_name() -> str:
@@ -1040,6 +1048,9 @@ class JsonLineProcess:
 
     def start(self) -> "JsonLineProcess":
         self.log(f"## spawn {self.argv} cwd={self.cwd}")
+        if not os.path.isdir(self.cwd):
+            # Windows reports this only as "The directory name is invalid" (WinError 267).
+            raise CrewError(f"working directory does not exist: {self.cwd}")
         try:
             # Binary pipes: we frame and decode ourselves, so Windows text mode
             # can't turn "\n" into "\r\n" or split lines on a stray "\r".
@@ -1049,7 +1060,7 @@ class JsonLineProcess:
                 **spawn_flags(),
             )
         except OSError as e:
-            raise CrewError(f"could not start {self.argv[0]}: {e}")
+            raise CrewError(f"could not start {self.argv[0]} (cwd {self.cwd}): {e}")
         if _CHILD_PID_FILE is not None:
             try:
                 _CHILD_PID_FILE.write_text(str(self.proc.pid))
@@ -2054,6 +2065,9 @@ def _run_turn(store: Store, name: str, prompt: str, echo: bool) -> dict[str, Any
                             + (f"Install it with `crew.py install {rec['agent']}`" if spec.registry_agent
                                else f"Install: {spec.install}"))
         argv0, launch_env, source = launch
+        if not os.path.isdir(opts.cwd):
+            raise CrewError(f"this session's working directory no longer exists: {opts.cwd}. "
+                            f"Start a new session (`new … --cwd DIR`) or recreate the directory.")
         trace(f"turn {n} → {spec.name} [{spec.protocol}, {source}, mode={opts.mode}] in {opts.cwd}")
         adapter = ADAPTERS[spec.protocol](spec, argv0, launch_env, opts, trace, store.wire_path(name))
         body = (brief(rec) if first and rec.get("brief", True) else "") + prompt
@@ -2295,7 +2309,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Handshake only — proves binary, protocol and sign-in without spending a turn."""
+    """Handshake (free): binary, protocol, sign-in. With --live, also a real
+    two-turn conversation across two processes: the whole path a lead uses."""
     cat = load_catalog()
     names = args.agents or [n for n in (cat.get("agents") or {}) if _quiet_runnable(n, cat)]
     rc = 0
@@ -2308,11 +2323,55 @@ def cmd_check(args: argparse.Namespace) -> int:
         t0 = time.monotonic()
         try:
             msg = _probe(spec, launch)
-            print(f"● {spec.name}: ok ({time.monotonic() - t0:.1f}s) — {msg}")
+            print(f"● {spec.name}: ok ({time.monotonic() - t0:.1f}s) — {msg}", flush=True)
         except Exception as e:
             rc = 1
-            print(f"✗ {spec.name}: {compact(str(e), 300)}" + (f"  → try `{spec.login}`" if spec.login else ""))
+            looks_auth = re.search(r"\bauth|log ?in\b|sign(ed)? ?(in|out)|credential|unauthori[sz]ed|\b40[13]\b",
+                                   str(e), re.I)
+            print(f"✗ {spec.name}: {compact(str(e), 300)}"
+                  + (f"  → sign in once with `{spec.login}`" if spec.login and looks_auth else ""))
+            continue
+        if args.live:
+            try:
+                print(f"  live: {_live_test(name)}", flush=True)
+            except Exception as e:
+                rc = 1
+                print(f"  live: ✗ {compact(str(e), 300)}  (retry: crew.py check --live {name})", flush=True)
     return rc
+
+
+def _live_test(agent: str) -> str:
+    """Two real turns in two processes: the second must recall the first."""
+    store = Store("crew-selftest")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", agent)[:40] or "agent"
+    if store.exists(name):
+        _remove(store, name, prune=False)
+    # A plain word, not a "token": some agents refuse to echo token-like strings.
+    word = f"{['papaya', 'walnut', 'harbor', 'violet', 'meadow', 'copper'][uuid.uuid4().int % 6]}-{uuid.uuid4().int % 9000 + 1000}"
+    probe_dir = crew_home() / "probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    store.save({"name": name, "agent": agent, "cwd": str(probe_dir), "mode": "read", "brief": True,
+                "lead": "crew's setup check",
+                "timeout": 300, "native_id": None, "turns": 0, "state": "idle", "pid": None,
+                "created_at": now(), "board": store.board})
+    try:
+        times = []
+        for prompt in (f"This is a quick connectivity check. Please reply with just this word: {word}",
+                       "Which word did I ask you to reply with a moment ago? Reply with just that word."):
+            store.lock(name)
+            try:
+                t = run_turn(store, name, prompt, echo=False)
+            finally:
+                store.unlock(name)
+            if not t["ok"]:
+                raise CrewError(f"live turn {t['n']} failed: {t['error']}")
+            if word not in (t.get("answer") or ""):
+                raise CrewError(f"live turn {t['n']}: expected {word}, got {compact(t.get('answer') or '(empty)', 80)!r}"
+                                + (" — the session did not resume" if t["n"] == 2 else ""))
+            times.append(t["duration_s"])
+        return f"2 turns ok ({times[0]}s + {times[1]}s), conversation resumed in a new process"
+    finally:
+        _remove(store, name, prune=False)
 
 
 def _quiet_runnable(name: str, cat: dict[str, Any]) -> bool:
@@ -2324,7 +2383,9 @@ def _quiet_runnable(name: str, cat: dict[str, Any]) -> bool:
 
 def _probe(spec: AgentSpec, launch: tuple[list[str], dict[str, str], str]) -> str:
     argv0, env_extra, source = launch
-    cwd = str(crew_home())
+    probe_dir = crew_home() / "probe"  # an empty, existing workspace for handshakes
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    cwd = str(probe_dir)
     o = TurnOpts(cwd=cwd)
     if spec.protocol == "claude":
         out = run_text(argv0 + ["--version"], timeout=30, env=child_env(spec))
@@ -2739,8 +2800,10 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--refresh", action="store_true", help="re-fetch the registry first")
     i.set_defaults(func=cmd_install)
 
-    ck = sub.add_parser("check", help="handshake with agents (no tokens spent)")
+    ck = sub.add_parser("check", help="handshake with agents (no tokens spent); --live runs a real 2-turn test")
     ck.add_argument("agents", nargs="*")
+    ck.add_argument("--live", action="store_true",
+                    help="also hold a tiny two-turn conversation per agent (a few tokens) to prove resume works")
     ck.set_defaults(func=cmd_check)
 
     b = sub.add_parser("boards", help="list session boards")

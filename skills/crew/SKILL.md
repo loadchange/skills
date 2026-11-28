@@ -25,6 +25,7 @@ All of it is in `catalog.json`. `scripts/sync_t3code.py` keeps the catalog in st
 C=<skill-path>/scripts/crew.py
 python3 $C agents            # catalog + registry: ● ready  ◐ installed by crew  ○ installable
 python3 $C check             # handshake with every ready agent; no tokens spent
+python3 $C check --live      # + a real two-turn chat per agent (a few tokens): proves spawn, session and resume
 python3 $C install gemini    # fetch a registry agent (binary / npm / uv), sha256-checked when given
 ```
 
@@ -188,6 +189,16 @@ unpacks a bundle every launch). The real cost is the work itself, from seconds t
   Then run the blocking form (`new`/`send` without `-d`) in the harness's own background mode, and read results with
   `show <name>`.
 - **Session names** must be valid Windows file names, so `con`, `nul`, `com1` and the like are rejected.
+- **PowerShell**: the same commands work. Only the shell syntax changes:
+
+  ```powershell
+  $C = "<skill-path>\scripts\crew.py"
+  python $C check --live
+  python $C new codex -n writer -d "Write the landing copy to $PWD\copy.md"
+  python $C wait
+  ```
+
+  crew creates its data directory on first use. Run `check --live` first on a new machine.
 
 ## When things go wrong
 
