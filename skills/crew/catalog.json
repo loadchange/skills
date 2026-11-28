@@ -1,0 +1,489 @@
+{
+  "schema": 1,
+  "about": "Agent catalog for crew. Native entries mirror t3code's built-in provider drivers; everything else resolves through the public ACP Registry that t3code's AcpRegistry driver uses. Keep in sync with `scripts/sync_t3code.py`.",
+  "t3code": {
+    "repo": "https://github.com/pingdotgg/t3code",
+    "commit": "c1cce2e8c6f6ba6be22dd141b8efa8c42ec430b8",
+    "commit_date": "2026-11-28T04:27:46-08:00",
+    "synced_at": "2026-11-28",
+    "built_in_drivers": [
+      "codex",
+      "claude",
+      "cursor",
+      "grok",
+      "fx",
+      "openCode",
+      "antigravity",
+      "kiro",
+      "pi",
+      "muse",
+      "acpRegistry"
+    ],
+    "registry_url": "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json",
+    "registry_quirk_ids": [
+      "claude-acp",
+      "devin",
+      "factory-droid",
+      "github-copilot-cli",
+      "glm-acp-agent",
+      "kimi-code",
+      "mistral-vibe",
+      "opencode",
+      "opencode-v2"
+    ],
+    "claude_env_scrub": [
+      "CLAUDECODE",
+      "CLAUDE_CODE_SESSION_ID",
+      "CLAUDE_CODE_HOST_SESSION_ID",
+      "CLAUDE_CODE_CHILD_SESSION",
+      "CLAUDE_CODE_SESSION_ATTENDED",
+      "CLAUDE_CODE_MESSAGING_SOCKET",
+      "CLAUDE_CODE_MESSAGING_TOKEN",
+      "CLAUDE_CODE_EXECPATH",
+      "CLAUDE_CODE_DESKTOP_APP_VERSION",
+      "CLAUDE_EFFORT",
+      "CLAUDE_PID",
+      "CLAUDE_AGENT_SDK_VERSION"
+    ],
+    "codex_launch_args": [
+      "app-server",
+      "-c",
+      "thread_unload_delay_secs=0"
+    ]
+  },
+  "agents": {
+    "codex": {
+      "protocol": "codex",
+      "t3code_driver": "codex",
+      "summary": "OpenAI Codex — precise coding, refactors, reviews, tight copy",
+      "bins": [
+        "codex"
+      ],
+      "args": [
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "{extra}"
+      ],
+      "install": "npm i -g @openai/codex",
+      "login": "codex login",
+      "t3code": [
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/codexLaunchArgs.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "packages/effect-codex-app-server/src/protocol.ts"
+      ]
+    },
+    "claude": {
+      "protocol": "claude",
+      "t3code_driver": "claude",
+      "aliases": [
+        "claude-code",
+        "cc"
+      ],
+      "summary": "Claude Code — coding, long-form writing, analysis, careful review",
+      "bins": [
+        "claude"
+      ],
+      "home_bins": [
+        "~/.claude/local/claude",
+        "~/.local/bin/claude"
+      ],
+      "env_drop": [
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_HOST_SESSION_ID",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_DESKTOP_APP_VERSION",
+        "CLAUDE_EFFORT",
+        "CLAUDE_PID",
+        "CLAUDE_AGENT_SDK_VERSION",
+        "ELECTRON_RUN_AS_NODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SSE_PORT"
+      ],
+      "install": "npm i -g @anthropic-ai/claude-code",
+      "login": "claude auth login",
+      "t3code": [
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeHome.ts",
+        "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+        "apps/server/src/textGeneration/ClaudeTextGeneration.ts"
+      ]
+    },
+    "grok": {
+      "protocol": "acp",
+      "t3code_driver": "grok",
+      "registry": "grok-build",
+      "aliases": [
+        "xai",
+        "grok-build"
+      ],
+      "summary": "xAI Grok Build — live X/Twitter + web search, image & video generation",
+      "bins": [
+        "grok"
+      ],
+      "home_bins": [
+        "~/.grok/bin/grok"
+      ],
+      "args": [
+        "agent",
+        "--no-leader",
+        {
+          "when": "model",
+          "args": [
+            "--model",
+            "{model}"
+          ]
+        },
+        {
+          "when": "effort",
+          "args": [
+            "--reasoning-effort",
+            "{effort}"
+          ]
+        },
+        {
+          "when": "mode=full",
+          "args": [
+            "--always-approve"
+          ]
+        },
+        "{extra}",
+        "stdio"
+      ],
+      "acp": {
+        "model_via": "flag",
+        "session_meta": {
+          "full": {
+            "yoloMode": true
+          }
+        },
+        "resume": "load",
+        "load_idle_ready": 2.0
+      },
+      "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+      "login": "grok login",
+      "t3code": [
+        "packages/provider-grok/src/server/acpSupport.ts",
+        "packages/provider-grok/src/server/xaiAcpExtension.ts"
+      ]
+    },
+    "agy": {
+      "protocol": "acp",
+      "t3code_driver": "antigravity",
+      "registry": "antigravity-acp",
+      "aliases": [
+        "antigravity"
+      ],
+      "summary": "Google Antigravity (Gemini) — research, web, multimodal, long context, coding",
+      "bins": [
+        "agy",
+        "antigravity"
+      ],
+      "args": [
+        "acp",
+        "{extra}"
+      ],
+      "env": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "PYTHONUNBUFFERED": "1"
+      },
+      "acp": {
+        "auth_method": "oauth-personal",
+        "auth_eager": true,
+        "resume": "resume",
+        "linger": true,
+        "private_tmp": true,
+        "mode_values": {
+          "full": "default",
+          "edit": "accept-edits",
+          "read": "default"
+        },
+        "startup_timeout": 120
+      },
+      "install": "https://antigravity.google (CLI: agy)",
+      "login": "agy acp --login",
+      "t3code": [
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/acp/AntigravityAcpSupport.ts",
+        "apps/server/src/provider/acp/AntigravityTurnOutcome.ts",
+        "apps/server/src/provider/acp/AntigravityChildWork.ts",
+        "apps/server/src/provider/antigravityAuthSupport.ts"
+      ]
+    },
+    "kiro": {
+      "protocol": "acp",
+      "t3code_driver": "kiro",
+      "registry": "kiro",
+      "summary": "AWS Kiro CLI — spec-driven coding",
+      "bins": [
+        "kiro-cli"
+      ],
+      "args": [
+        "acp",
+        "--agent-engine=v3",
+        "--auth-method=cli",
+        "{extra}"
+      ],
+      "acp": {
+        "config": {
+          "full": {
+            "autopilot": "on"
+          }
+        },
+        "effort_config": "effortLevel"
+      },
+      "install": "https://kiro.dev/cli",
+      "t3code": [
+        "packages/provider-kiro/src/server/acpSupport.ts",
+        "packages/provider-kiro/src/server/adapter.ts"
+      ]
+    },
+    "fx": {
+      "protocol": "acp",
+      "t3code_driver": "fx",
+      "summary": "vercel-labs fx agent",
+      "bins": [
+        "fx"
+      ],
+      "args": [
+        "acp",
+        "{extra}"
+      ],
+      "acp": {
+        "mode_values": {
+          "full": "full-access",
+          "edit": "auto",
+          "read": "ask"
+        },
+        "effort_config": "effort"
+      },
+      "install": "https://github.com/vercel-labs/fx",
+      "t3code": [
+        "packages/provider-fx/src/server/acpSupport.ts"
+      ]
+    },
+    "cursor": {
+      "t3code_driver": "cursor",
+      "registry": "cursor",
+      "aliases": [
+        "cursor-agent"
+      ],
+      "summary": "Cursor Agent CLI (ACP mode; t3code itself uses @cursor/sdk)",
+      "login": "cursor-agent login",
+      "t3code": [
+        "packages/provider-cursor/src/server/CursorAgentSdk.ts"
+      ]
+    },
+    "opencode": {
+      "t3code_driver": "opencode",
+      "registry": "opencode",
+      "summary": "OpenCode (ACP mode; t3code itself uses `opencode serve` HTTP)",
+      "t3code": [
+        "packages/provider-opencode/src/server/OpenCodeRuntime.ts"
+      ]
+    },
+    "pi": {
+      "t3code_driver": "pi",
+      "registry": "pi-acp",
+      "summary": "Pi coding agent via the pi-acp bridge (t3code itself uses `pi --mode rpc`)",
+      "t3code": [
+        "packages/provider-pi/src/server/rpc.ts"
+      ]
+    },
+    "muse": {
+      "t3code_driver": "muse",
+      "registry": "muse-code",
+      "env": {
+        "MUSE_NO_AUTO_UPDATE": "1"
+      },
+      "summary": "Meta Muse Code (ACP mode; t3code itself uses its MSP protocol)",
+      "t3code": [
+        "packages/provider-muse/src/server/sdk.ts"
+      ]
+    },
+    "gemini": {
+      "registry": "gemini",
+      "aliases": [
+        "gemini-cli"
+      ],
+      "summary": "Google Gemini CLI"
+    },
+    "copilot": {
+      "registry": "github-copilot-cli",
+      "aliases": [
+        "github-copilot"
+      ],
+      "summary": "GitHub Copilot CLI"
+    },
+    "qwen": {
+      "registry": "qwen-code",
+      "summary": "Qwen Code",
+      "bins": [
+        "qwen"
+      ]
+    },
+    "kimi": {
+      "registry": "kimi-code",
+      "summary": "Moonshot Kimi Code"
+    },
+    "droid": {
+      "registry": "factory-droid",
+      "aliases": [
+        "factory"
+      ],
+      "summary": "Factory Droid"
+    },
+    "goose": {
+      "registry": "goose",
+      "summary": "Block Goose"
+    },
+    "amp": {
+      "registry": "amp-acp",
+      "summary": "Sourcegraph Amp"
+    },
+    "devin": {
+      "registry": "devin",
+      "summary": "Cognition Devin CLI"
+    },
+    "cline": {
+      "registry": "cline",
+      "summary": "Cline"
+    },
+    "auggie": {
+      "registry": "auggie",
+      "summary": "Augment Code"
+    },
+    "junie": {
+      "registry": "junie",
+      "summary": "JetBrains Junie"
+    },
+    "vibe": {
+      "registry": "mistral-vibe",
+      "aliases": [
+        "mistral"
+      ],
+      "summary": "Mistral Vibe"
+    },
+    "claude-acp": {
+      "registry": "claude-acp",
+      "summary": "Claude via the ACP adapter (prefer `claude`)"
+    },
+    "codex-acp": {
+      "registry": "codex-acp",
+      "summary": "Codex via the ACP adapter (prefer `codex`)"
+    }
+  },
+  "registry_overrides": {
+    "claude-acp": {
+      "env": {
+        "CLAUDE_AGENT_ACP_EXPERIMENTAL_V2": "1"
+      },
+      "t3code": [
+        "packages/provider-acp-registry/src/server/adapter.ts"
+      ]
+    },
+    "antigravity-acp": {
+      "env": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "PYTHONUNBUFFERED": "1"
+      },
+      "acp": {
+        "auth_method": "oauth-personal",
+        "auth_eager": true,
+        "resume": "resume",
+        "linger": true,
+        "private_tmp": true,
+        "mode_values": {
+          "full": "default",
+          "edit": "accept-edits",
+          "read": "default"
+        },
+        "startup_timeout": 120
+      }
+    },
+    "grok-build": {
+      "acp": {
+        "session_meta": {
+          "full": {
+            "yoloMode": true
+          }
+        },
+        "resume": "load",
+        "load_idle_ready": 2.0
+      }
+    },
+    "kiro": {
+      "args_append": [
+        "--agent-engine=v3",
+        "--auth-method=cli"
+      ],
+      "acp": {
+        "config": {
+          "full": {
+            "autopilot": "on"
+          }
+        },
+        "effort_config": "effortLevel"
+      }
+    },
+    "muse-code": {
+      "env": {
+        "MUSE_NO_AUTO_UPDATE": "1"
+      }
+    },
+    "devin": {
+      "notes": "t3code grants Devin the ACP terminal capability; crew does not implement client terminals, so Devin runs commands only through its own tools.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/devinAcp.ts"
+      ]
+    },
+    "kimi-code": {
+      "notes": "Kimi reports end_turn even when the turn failed (t3code reads wire.jsonl to tell). Read the answer before trusting it.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/kimiAcp.ts"
+      ]
+    },
+    "github-copilot-cli": {
+      "notes": "Cancelling a Copilot prompt also kills the background agents it started.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/copilotAcp.ts"
+      ]
+    },
+    "factory-droid": {
+      "notes": "Droid asks questions through elicitation forms; crew declines them (no human attached).",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/droidAcp.ts"
+      ]
+    },
+    "opencode": {
+      "notes": "OpenCode questions arrive as elicitation forms; crew declines them.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/opencodeAcp.ts"
+      ]
+    },
+    "opencode-v2": {
+      "notes": "Same quirks as opencode.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/opencodeAcp.ts"
+      ]
+    },
+    "glm-acp-agent": {
+      "notes": "Reports per-turn prompt usage.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/adapter.ts"
+      ]
+    },
+    "mistral-vibe": {
+      "notes": "Emits _session/retrying notifications while it retries upstream errors.",
+      "t3code": [
+        "packages/provider-acp-registry/src/server/adapter.ts"
+      ]
+    }
+  }
+}

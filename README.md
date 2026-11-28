@@ -9,6 +9,9 @@ This is my personal Claude Skills marketplace, forked from [Anthropic's official
 ### grok
 Delegate live X (Twitter) and web research to the locally-installed [Grok Build](https://docs.x.ai/build/overview) agent over ACP — search posts, find accounts, read threads and replies, track sentiment, or get current facts, returned as a cited report. Works from any agent tool that can run a shell command.
 
+### crew
+Summon the other AI coding agents on your machine — Codex, Claude Code, Grok, Antigravity (agy), Gemini, Copilot, Cursor, Kiro, Goose, Qwen, Kimi and every agent in the [ACP Registry](https://agentclientprotocol.com) — as named sub-agents. Hand each a task, run them in parallel, keep a live conversation with each for follow-ups, and integrate the results as the lead. Agent knowledge is distilled from [t3code](https://github.com/pingdotgg/t3code)'s provider drivers and kept in sync with `scripts/sync_t3code.py`.
+
 ### polymarket-wallet
 Polymarket wallet trading analysis and report generation — look up a trader by wallet address or display name to get positions, P&L, and win rate.
 
