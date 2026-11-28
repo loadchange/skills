@@ -123,27 +123,93 @@ def compact(v: Any, width: int = 100) -> str:
     return s if len(s) <= width else s[: width - 1] + "…"
 
 
+IS_WINDOWS = os.name == "nt"
+
+
 def pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
+    if IS_WINDOWS:
+        # Never os.kill(pid, 0) on Windows: 0 is CTRL_C_EVENT, so a liveness
+        # probe would interrupt the process. Ask the kernel instead.
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, not ours
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    except OSError:
+        return False
     return True
+
+
+def _retry_locked(fn: Callable[[], Any]) -> Any:
+    """Windows refuses to replace or read a file another process holds open;
+    the holder is one of our own short reads, so a brief retry clears it."""
+    for i in range(60):
+        try:
+            return fn()
+        except PermissionError:
+            if i == 59:
+                raise
+            time.sleep(0.05)
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _retry_locked(lambda: os.replace(tmp, path))
+
+
+def read_text(path: Path) -> str:
+    return _retry_locked(lambda: path.read_text(encoding="utf-8"))
+
+
+def rmtree(path: Path) -> None:
+    """shutil.rmtree that also removes read-only files (common on Windows)."""
+    def onerror(func: Callable[..., Any], target: str, _exc: Any) -> None:
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+    if path.exists():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=onerror)
+        else:
+            shutil.rmtree(path, onerror=onerror)
+
+
+def run_text(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
+             cwd: str | None = None) -> subprocess.CompletedProcess:
+    """subprocess.run for helper commands: UTF-8, no console window on Windows."""
+    kw: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, env=env, cwd=cwd, **kw)
 
 
 def crew_home() -> Path:
-    return Path(os.environ.get("CREW_HOME") or (Path.home() / ".cache" / "crew")).expanduser()
+    if os.environ.get("CREW_HOME"):
+        return Path(os.environ["CREW_HOME"]).expanduser()
+    if IS_WINDOWS and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "crew"
+    return Path.home() / ".cache" / "crew"
 
 
 def lead_name() -> str:
@@ -165,6 +231,66 @@ def platform_target() -> str | None:
     m = platform.machine().lower()
     arch = "aarch64" if m in ("arm64", "aarch64") else "x86_64" if m in ("x86_64", "amd64") else None
     return f"{osname}-{arch}" if osname and arch else None
+
+
+def platform_targets() -> list[str]:
+    """Targets to try, best first. Windows on ARM runs x86_64 builds under
+    emulation when there is no native one (t3code does the same)."""
+    t = platform_target()
+    if not t:
+        return []
+    return [t, "windows-x86_64"] if t == "windows-aarch64" else [t]
+
+
+def binary_target(dist: dict[str, Any]) -> dict[str, Any] | None:
+    targets = dist.get("binary") or {}
+    return next((targets[t] for t in platform_targets() if t in targets), None)
+
+
+EXE_SUFFIXES = (".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+
+
+def find_file(base: Path) -> Path | None:
+    """`base` itself, or on Windows base.exe / base.cmd / base.bat."""
+    for suf in ("",) + (EXE_SUFFIXES if os.name == "nt" else ()):
+        p = base.with_name(base.name + suf) if suf else base
+        if p.is_file():
+            return p
+    return None
+
+
+def launch_argv(path: str) -> list[str]:
+    """argv prefix that runs `path`.
+
+    npm installs Windows `.cmd` shims, which CreateProcess can only run through
+    cmd.exe and its quoting rules. Run the entry the shim points at instead: a
+    native .exe directly, a .js file with node. t3code does the same for Claude
+    (Drivers/ClaudeExecutable.ts)."""
+    if not IS_WINDOWS or os.path.splitext(path)[1].lower() not in (".cmd", ".bat"):
+        return [path]
+    shim_dir = os.path.dirname(path)
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [path]
+    rels = re.findall(r'"%~?dp0%?\\([^"%]+)"', text)
+    if os.path.basename(path).lower().startswith("claude."):
+        rels += [r"node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+                 r"node_modules\@anthropic-ai\claude-code\cli.js",
+                 r"..\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe"]
+    for rel in rels:
+        target = os.path.normpath(os.path.join(shim_dir, rel))
+        low = target.lower()
+        if low.endswith("\\node.exe") or not os.path.isfile(target):
+            continue
+        if low.endswith(".exe"):
+            return [target]
+        if low.endswith((".js", ".mjs", ".cjs")):
+            node = os.path.join(shim_dir, "node.exe")
+            node = node if os.path.isfile(node) else shutil.which("node")
+            if node:
+                return [node, target]
+    return [path]  # unknown shim: let CreateProcess run it through cmd.exe
 
 
 # --------------------------------------------------------------------------- #
@@ -247,8 +373,8 @@ class AgentSpec:
             if p:
                 return p
         for hb in self.home_bins:
-            p = Path(hb).expanduser()
-            if p.is_file() and os.access(p, os.X_OK):
+            p = find_file(Path(hb).expanduser())
+            if p and os.access(p, os.X_OK):
                 return str(p)
         return None
 
@@ -260,16 +386,16 @@ class AgentSpec:
         """
         if self.command:
             exe = shutil.which(self.command[0]) or self.command[0]
-            return [exe] + self.command[1:], {}, "custom"
+            return launch_argv(exe) + self.command[1:], {}, "custom"
         if prefer != "registry":
             b = self.local_binary()
             if b:
-                return [b], {}, "local"
+                return launch_argv(b), {}, "local"
         if self.registry_agent:
             r = installed_receipt(self.registry_agent)
             if r:
                 # Registry args live in self.args (the template), not here.
-                return [r["executable"]], dict(r.get("env") or {}), f"registry:{r['kind']}"
+                return launch_argv(r["executable"]), dict(r.get("env") or {}), f"registry:{r['kind']}"
         return None
 
     def runnable(self) -> bool:
@@ -328,11 +454,10 @@ def registry_spec(cat: dict[str, Any], agent: dict[str, Any], name: str | None =
     dist = agent.get("distribution") or {}
     reg_args: list[str] = []
     local_names: list[str] = []
-    tgt = platform_target()
-    binary = (dist.get("binary") or {}).get(tgt or "") if dist.get("binary") else None
+    binary = binary_target(dist)
     if binary:
         reg_args = list(binary.get("args") or [])
-        local_names.append(os.path.basename(binary.get("cmd") or ""))
+        local_names.append(re.sub(r"\.exe$", "", os.path.basename(binary.get("cmd") or ""), flags=re.I))
     for kind in ("npx", "uvx"):
         d = dist.get(kind)
         if d:
@@ -433,9 +558,9 @@ def installed_receipt(agent: dict[str, Any]) -> dict[str, Any] | None:
 def plan_install(agent: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Pick a distribution the way t3code does: binary, then npx, then uvx."""
     dist = agent.get("distribution") or {}
-    tgt = platform_target()
-    if dist.get("binary") and tgt in dist["binary"]:
-        return "binary", dist["binary"][tgt]
+    b = binary_target(dist)
+    if b:
+        return "binary", b
     if dist.get("npx") and shutil.which("npm"):
         return "npx", dist["npx"]
     if dist.get("uvx") and shutil.which("uv"):
@@ -451,8 +576,7 @@ def install_agent(agent: dict[str, Any], log: Callable[[str], None]) -> dict[str
                         f"(has: {kinds}; npx needs npm, uvx needs uv)")
     kind, d = plan
     root = agent_dir(agent)
-    if root.exists():
-        shutil.rmtree(root)
+    rmtree(root)
     root.mkdir(parents=True)
     receipt: dict[str, Any] = {"id": agent["id"], "version": agent["version"], "kind": kind,
                                "args": list(d.get("args") or []), "env": dict(d.get("env") or {}),
@@ -466,7 +590,7 @@ def install_agent(agent: dict[str, Any], log: Callable[[str], None]) -> dict[str
         if d.get("sha256"):
             got = hashlib.sha256(data).hexdigest()
             if got.lower() != d["sha256"].lower():
-                shutil.rmtree(root)
+                rmtree(root)
                 raise CrewError(f"sha256 mismatch for {url}: expected {d['sha256']}, got {got}")
             log("sha256 verified")
         else:
@@ -480,7 +604,12 @@ def install_agent(agent: dict[str, Any], log: Callable[[str], None]) -> dict[str
     elif kind == "npx":
         pkg = d["package"]
         log(f"npm install {pkg} (prefix {root})")
-        _run_install(["npm", "install", "--global", "--no-fund", "--no-audit", pkg, "--prefix", str(root)])
+        npm = shutil.which("npm")  # npm.cmd on Windows: a bare "npm" would not be found
+        if not npm:
+            raise CrewError("npm not found")
+        # An inherited npm_config_prefix (any case on Windows) would beat --prefix.
+        env = {k: v for k, v in os.environ.items() if k.lower() != "npm_config_prefix"}
+        _run_install([npm, "install", "--global", "--no-fund", "--no-audit", pkg, "--prefix", str(root)], env=env)
         exe = _npm_bin(root, package_name(pkg), agent["id"])
         receipt.update(executable=str(exe), source=f"npm:{pkg}")
     else:  # uvx
@@ -489,9 +618,9 @@ def install_agent(agent: dict[str, Any], log: Callable[[str], None]) -> dict[str
         spec = pkg if "==" in pkg else f"{name}=={pkg[len(name) + 1:]}"
         log(f"uv tool install {spec}")
         env = dict(os.environ, UV_TOOL_DIR=str(root / "tools"), UV_TOOL_BIN_DIR=str(root / "bin"))
-        _run_install(["uv", "tool", "install", "--force", spec], env=env)
+        _run_install([shutil.which("uv") or "uv", "tool", "install", "--force", spec], env=env)
         cands = [agent["id"], name, re.sub(r"-acp$", "", name)]
-        exe = next((root / "bin" / c for c in cands if (root / "bin" / c).is_file()), None)
+        exe = next((f for c in cands for f in [find_file(root / "bin" / c)] if f), None)
         if not exe:
             bins = sorted(p.name for p in (root / "bin").glob("*")) if (root / "bin").is_dir() else []
             if len(bins) == 1:
@@ -505,7 +634,7 @@ def install_agent(agent: dict[str, Any], log: Callable[[str], None]) -> dict[str
 
 def _run_install(cmd: list[str], env: dict[str, str] | None = None) -> None:
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, env=env)
+        out = run_text(cmd, timeout=1200, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise CrewError(f"{' '.join(cmd[:3])} failed: {e}")
     if out.returncode != 0:
@@ -514,7 +643,10 @@ def _run_install(cmd: list[str], env: dict[str, str] | None = None) -> None:
 
 
 def _npm_bin(root: Path, pkg: str, agent_id: str) -> Path:
-    manifest = root / "lib" / "node_modules" / pkg / "package.json"
+    # `npm install --global --prefix root` lays out bin/ + lib/node_modules on
+    # POSIX, but puts the .cmd shims in root itself + root/node_modules on Windows.
+    bin_dir, modules = (root, root / "node_modules") if IS_WINDOWS else (root / "bin", root / "lib" / "node_modules")
+    manifest = modules / pkg / "package.json"
     names: list[str] = []
     try:
         m = json.loads(manifest.read_text(encoding="utf-8"))
@@ -526,10 +658,10 @@ def _npm_bin(root: Path, pkg: str, agent_id: str) -> Path:
     prefer = [agent_id, unscoped, re.sub(r"-acp$", "", unscoped)]
     ordered = [n for n in prefer if n in names] + [n for n in names if n not in prefer] + prefer
     for n in ordered:
-        p = root / "bin" / n
-        if p.exists():
+        p = find_file(bin_dir / n)
+        if p:
             return p
-    raise CrewError(f"npm installed {pkg} but found no executable in {root / 'bin'}")
+    raise CrewError(f"npm installed {pkg} but found no executable in {bin_dir}")
 
 
 def _extract(data: bytes, dest: Path, cmd_name: str) -> None:
@@ -576,15 +708,23 @@ def default_board() -> str:
     if os.environ.get("CREW_BOARD"):
         return os.environ["CREW_BOARD"]
     cwd = os.path.realpath(os.getcwd())
-    base = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(cwd) or "root")[:40]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(cwd) or "root")[:40].lstrip("._-") or "root"
     return f"{base}-{hashlib.sha1(cwd.encode()).hexdigest()[:8]}"
 
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Names become directories; keep them valid on Windows too.
+WIN_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def valid_name(name: str) -> bool:
+    return bool(NAME_RE.match(name)) and not name.endswith(".") and name.split(".")[0].lower() not in WIN_RESERVED
 
 
 class Store:
     def __init__(self, board: str):
+        if not valid_name(board):
+            die(f"bad board name {board!r} (letters, digits, . _ -; not a reserved Windows name)")
         self.board = board
         self.root = crew_home() / "boards" / board
         self.root.mkdir(parents=True, exist_ok=True)
@@ -600,10 +740,11 @@ class Store:
         if not p.is_file():
             known = ", ".join(self.names()) or "(none)"
             die(f"no session named {name!r} on board {self.board!r}. Sessions: {known}")
-        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec = json.loads(read_text(p))
         if rec.get("state") == "running" and not pid_alive(rec.get("pid")):
             rec.update(state="failed", pid=None,
-                       last_error=rec.get("last_error") or "worker process exited unexpectedly")
+                       last_error=rec.get("last_error")
+                       or f"worker process exited unexpectedly (see {self.dir(name) / 'worker.log'})")
             self.save(rec)
         return rec
 
@@ -618,7 +759,7 @@ class Store:
         p = self.dir(name) / "turns.jsonl"
         out = []
         if p.is_file():
-            for line in p.read_text(encoding="utf-8").splitlines():
+            for line in read_text(p).splitlines():
                 try:
                     out.append(json.loads(line))
                 except json.JSONDecodeError:
@@ -782,7 +923,82 @@ def pick_answer(messages: list[str]) -> str:
 # --------------------------------------------------------------------------- #
 
 
+class TurnCancelled(Exception):
+    """The lead ran `crew.py cancel` on this session."""
+
+
+# Per-turn hooks, set by run_turn(): a cancel flag the adapters poll (works the
+# same on every OS, unlike signals), and where to record the agent's pid so a
+# hard cancel can kill it even if the worker is gone.
+_CANCEL_FILE: Path | None = None
+_CHILD_PID_FILE: Path | None = None
+
+
+def check_cancel() -> None:
+    if _CANCEL_FILE is not None and _CANCEL_FILE.exists():
+        raise TurnCancelled("cancelled by the lead")
+
+
+def spawn_flags(detached: bool = False) -> dict[str, Any]:
+    """Popen kwargs giving a child its own process group, so the user's Ctrl+C
+    and terminal don't reach it and crew can stop the whole tree."""
+    if not IS_WINDOWS:
+        return {"start_new_session": True}
+    if detached:  # survives the shell that started it; no console window
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+
+
+def _taskkill(pid: int) -> None:
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+    try:
+        run_text([exe, "/PID", str(pid), "/T", "/F"], timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def kill_pid_tree(pid: int | None) -> None:
+    """Kill a process and its descendants by pid (no Popen handle needed)."""
+    if not pid or not pid_alive(pid):
+        return
+    if IS_WINDOWS:
+        _taskkill(pid)
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def interrupt_tree(p: subprocess.Popen) -> None:
+    """Polite stop. POSIX: SIGINT to the group. Windows: a CREATE_NO_WINDOW child
+    has no console we can send Ctrl+C to, so close() kills the tree instead."""
+    if IS_WINDOWS or p.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGINT)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def kill_tree(p: subprocess.Popen) -> None:
+    """Terminate a child and everything it started: taskkill /T on Windows (as
+    t3code does), the process group elsewhere."""
+    if IS_WINDOWS:
+        if p.poll() is None:
+            _taskkill(p.pid)
+            try:
+                p.kill()
+            except OSError:
+                pass
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return
     try:
         pgid = os.getpgid(p.pid)
     except (ProcessLookupError, OSError):
@@ -816,7 +1032,7 @@ class JsonLineProcess:
                  stdin_text: str | None = None):
         self.argv, self.cwd, self.env, self.label = argv, cwd, env, label
         self.wire = open(wire, "a", encoding="utf-8") if wire else None
-        self.proc: subprocess.Popen[str] | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
         self.q: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.stderr_tail: list[str] = []
         self.lock = threading.Lock()
@@ -825,20 +1041,26 @@ class JsonLineProcess:
     def start(self) -> "JsonLineProcess":
         self.log(f"## spawn {self.argv} cwd={self.cwd}")
         try:
+            # Binary pipes: we frame and decode ourselves, so Windows text mode
+            # can't turn "\n" into "\r\n" or split lines on a stray "\r".
             self.proc = subprocess.Popen(
                 self.argv, cwd=self.cwd, env=self.env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", bufsize=1,
-                start_new_session=True,  # own process group: we can kill the whole tree
+                **spawn_flags(),
             )
         except OSError as e:
             raise CrewError(f"could not start {self.argv[0]}: {e}")
+        if _CHILD_PID_FILE is not None:
+            try:
+                _CHILD_PID_FILE.write_text(str(self.proc.pid))
+            except OSError:
+                pass
         threading.Thread(target=self._pump_out, daemon=True).start()
         threading.Thread(target=self._pump_err, daemon=True).start()
         if self.stdin_text is not None:
             try:
                 assert self.proc.stdin
-                self.proc.stdin.write(self.stdin_text)
+                self.proc.stdin.write(self.stdin_text.encode("utf-8"))
                 self.proc.stdin.close()
             except (BrokenPipeError, OSError):
                 pass
@@ -851,8 +1073,8 @@ class JsonLineProcess:
 
     def _pump_out(self) -> None:
         assert self.proc and self.proc.stdout
-        for line in self.proc.stdout:
-            line = line.strip()
+        for raw in self.proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
             self.log("<< " + line)
@@ -866,7 +1088,8 @@ class JsonLineProcess:
 
     def _pump_err(self) -> None:
         assert self.proc and self.proc.stderr
-        for line in self.proc.stderr:
+        for raw in self.proc.stderr:
+            line = raw.decode("utf-8", "replace")
             self.log("!! " + line.rstrip())
             self.stderr_tail.append(line)
             del self.stderr_tail[:-80]
@@ -883,7 +1106,7 @@ class JsonLineProcess:
         assert self.proc and self.proc.stdin
         with self.lock:
             try:
-                self.proc.stdin.write(s + "\n")
+                self.proc.stdin.write((s + "\n").encode("utf-8"))
                 self.proc.stdin.flush()
             except (BrokenPipeError, ValueError, OSError):
                 raise CrewError(self.exit_reason())
@@ -902,6 +1125,11 @@ class JsonLineProcess:
                 pass
         if p:
             kill_tree(p)
+        if _CHILD_PID_FILE is not None:
+            try:
+                _CHILD_PID_FILE.unlink()
+            except OSError:
+                pass
         if self.wire:
             self.wire.close()
             self.wire = None
@@ -917,6 +1145,7 @@ class RpcProcess(JsonLineProcess):
         self.on_request: Callable[[str, dict[str, Any]], dict[str, Any] | None] = lambda m, p: None
         self.on_notify: Callable[[str, dict[str, Any]], None] = lambda m, p: None
         self.last_activity = time.monotonic()
+        self.last_rid = 0
 
     def send(self, obj: dict[str, Any]) -> None:
         self.write({"jsonrpc": "2.0", **obj} if self.jsonrpc else obj)
@@ -926,9 +1155,9 @@ class RpcProcess(JsonLineProcess):
 
     def request(self, method: str, params: dict[str, Any], timeout: float,
                 heartbeat: Callable[[], None] | None = None,
-                idle_ready: float | None = None) -> dict[str, Any]:
+                idle_ready: float | None = None, cancellable: bool = True) -> dict[str, Any]:
         self.next_id += 1
-        rid = self.next_id
+        rid = self.last_rid = self.next_id
         self.send({"id": rid, "method": method, "params": params})
         box: dict[str, Any] = {}
         start = time.monotonic()
@@ -943,14 +1172,17 @@ class RpcProcess(JsonLineProcess):
                 return True
             return False
 
-        self.pump(timeout, until=done, heartbeat=heartbeat, what=method, rid=rid, box=box)
+        self.pump(timeout, until=done, heartbeat=heartbeat, what=method, rid=rid, box=box, cancellable=cancellable)
         return box["result"]
 
     def pump(self, timeout: float, until: Callable[[], bool], heartbeat: Callable[[], None] | None = None,
-             what: str = "agent", rid: int | None = None, box: dict[str, Any] | None = None) -> None:
+             what: str = "agent", rid: int | None = None, box: dict[str, Any] | None = None,
+             cancellable: bool = True) -> None:
         deadline = time.monotonic() + timeout
         last_beat = time.monotonic()
         while not until():
+            if cancellable:
+                check_cancel()
             t = time.monotonic()
             if t >= deadline:
                 raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {what}")
@@ -1061,7 +1293,7 @@ class AcpAdapter:
             tmp_root = crew_home() / "tmp"
             tmp_root.mkdir(parents=True, exist_ok=True)
             tmpdir = tempfile.mkdtemp(prefix=f"{self.s.name}-", dir=str(tmp_root))
-            extra_env["TMPDIR"] = tmpdir
+            extra_env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
         argv = self.launch + build_args(self.s.args, self.o)
         rpc = RpcProcess(argv, self.o.cwd, child_env(self.s, extra_env), self.wire, label=self.s.name)
 
@@ -1184,11 +1416,12 @@ class AcpAdapter:
                 res = rpc.request("session/prompt", {"sessionId": r.native_id,
                                                      "prompt": [{"type": "text", "text": prompt}]},
                                   timeout=self.o.timeout, heartbeat=beat)
-            except TimeoutError:
-                self.trace("timeout — sending session/cancel")
+            except (TimeoutError, TurnCancelled) as e:
+                self.trace(f"{'cancelled' if isinstance(e, TurnCancelled) else 'timeout'} — sending session/cancel")
                 try:
                     rpc.notify("session/cancel", {"sessionId": r.native_id})
-                    rpc.pump(15, until=lambda: False)
+                    box: dict[str, Any] = {}  # wait for the prompt to return stopReason=cancelled
+                    rpc.pump(15, until=lambda: "result" in box, rid=rpc.last_rid, box=box, cancellable=False)
                 except Exception:
                     pass
                 raise
@@ -1251,7 +1484,7 @@ class AcpAdapter:
             rpc.pump(deadline - start + 1, until=settled,
                      heartbeat=lambda: self.trace("waiting on background work…"), what="background work")
         except (TimeoutError, CrewError):
-            pass
+            pass  # TurnCancelled propagates
         still = open_bg()
         if still:
             r.notes.append(f"stopped waiting with {len(still)} background task(s) still open "
@@ -1515,10 +1748,12 @@ class CodexAdapter:
             st["turn"] = (tres.get("turn") or {}).get("id")
             try:
                 rpc.pump(self.o.timeout, until=lambda: st["done"] is not None, heartbeat=beat, what="turn/completed")
-            except TimeoutError:
-                self.trace("timeout — sending turn/interrupt")
+            except (TimeoutError, TurnCancelled) as e:
+                self.trace(f"{'cancelled' if isinstance(e, TurnCancelled) else 'timeout'} — sending turn/interrupt")
                 try:
-                    rpc.request("turn/interrupt", {"threadId": r.native_id, "turnId": st["turn"]}, timeout=20)
+                    rpc.request("turn/interrupt", {"threadId": r.native_id, "turnId": st["turn"]}, timeout=20,
+                                cancellable=False)
+                    rpc.pump(15, until=lambda: st["done"] is not None, cancellable=False)
                 except Exception:
                     pass
                 raise
@@ -1592,6 +1827,7 @@ class ClaudeAdapter:
         proc = JsonLineProcess(argv, self.o.cwd, child_env(self.s, self.launch_env), self.wire,
                                label="claude", stdin_text=prompt)
         result: dict[str, Any] | None = None
+        stale: dict[str, Any] | None = None
         msg_text: dict[str, list[str]] = {}
         msg_order: list[str] = []
         by_id: dict[str, dict[str, Any]] = {}
@@ -1600,6 +1836,7 @@ class ClaudeAdapter:
             start = time.monotonic()
             last_beat = start
             while True:
+                check_cancel()
                 t = time.monotonic()
                 if t - start >= self.o.timeout:
                     self.trace("timeout — stopping claude")
@@ -1652,18 +1889,27 @@ class ClaudeAdapter:
                             if e:
                                 e["status"] = "failed" if block.get("is_error") else "completed"
                 elif typ == "result":
-                    result = m
-                    break
-        except TimeoutError:
+                    # Resuming a session whose last turn was cancelled: Claude first
+                    # closes that turn with an empty result (num_turns 0, no
+                    # terminal_reason), then runs our prompt. Skip it.
+                    if (not native_id or m.get("num_turns") or m.get("terminal_reason") or m.get("is_error")
+                            or (m.get("result") or "").strip()):
+                        result = m
+                        break
+                    stale = m
+                    self.trace("closed the interrupted previous turn; continuing")
+        except (TimeoutError, TurnCancelled):
             if proc.proc:
+                interrupt_tree(proc.proc)
                 try:
-                    os.killpg(os.getpgid(proc.proc.pid), signal.SIGINT)
-                except OSError:
+                    proc.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
                     pass
             raise
         finally:
             proc.close(grace=5)
 
+        result = result or stale
         r.messages = ["".join(msg_text[k]).strip() for k in msg_order if "".join(msg_text[k]).strip()]
         for e in r.tools:
             if e.get("status") == "completed" and e.get("path"):
@@ -1765,6 +2011,20 @@ def history_handoff(turns: list[dict[str, Any]], budget: int = 14000) -> str:
 
 def run_turn(store: Store, name: str, prompt: str, echo: bool) -> dict[str, Any]:
     """Run one turn on a session synchronously (caller holds the lock)."""
+    global _CANCEL_FILE, _CHILD_PID_FILE
+    _CANCEL_FILE, _CHILD_PID_FILE = store.dir(name) / "cancel", store.dir(name) / "child.pid"
+    try:
+        return _run_turn(store, name, prompt, echo)
+    finally:
+        for f in (_CANCEL_FILE, _CHILD_PID_FILE):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        _CANCEL_FILE = _CHILD_PID_FILE = None
+
+
+def _run_turn(store: Store, name: str, prompt: str, echo: bool) -> dict[str, Any]:
     rec = store.load(name)
     n = int(rec.get("turns") or 0) + 1
     trace = Trace(f"{name}·{rec['agent']}", store.trace_path(name), echo)
@@ -1813,6 +2073,8 @@ def run_turn(store: Store, name: str, prompt: str, echo: bool) -> dict[str, Any]
                              "— ask it to report what happened")
         reported = [os.path.normpath(f if os.path.isabs(f) else os.path.join(opts.cwd, f)) for f in res.files]
         res.files = list(dict.fromkeys(reported + changed_files(before, opts.cwd)))
+    except TurnCancelled:
+        res.ok, res.error = False, "cancelled by the lead"
     except (CrewError, TimeoutError) as e:
         res.ok, res.error = False, str(e)
     except KeyboardInterrupt:
@@ -1868,14 +2130,23 @@ def print_turn(rec: dict[str, Any], turn: dict[str, Any], as_json: bool, header:
         print()
 
 
+def decode_text(data: bytes) -> str:
+    """UTF-8 (with or without BOM) first; else the locale's code page (e.g. GBK)."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        import locale
+        return data.decode(locale.getpreferredencoding(False) or "utf-8", "replace")
+
+
 def read_prompt(args: argparse.Namespace) -> str:
     parts: list[str] = []
     if getattr(args, "file", None):
         for f in args.file:
-            parts.append(Path(f).read_text(encoding="utf-8"))
+            parts.append(decode_text(Path(f).read_bytes()))
     p = getattr(args, "prompt", None)
     if p == "-" or (not p and not parts and not sys.stdin.isatty()):
-        parts.append(sys.stdin.read())
+        parts.append(decode_text(sys.stdin.buffer.read()) if hasattr(sys.stdin, "buffer") else sys.stdin.read())
     elif p:
         parts.insert(0, p)
     text = "\n\n".join(x.strip() for x in parts if x and x.strip())
@@ -1889,11 +2160,27 @@ def launch_detached(store: Store, name: str, prompt: str) -> int:
     pend = d / f"pending-{int(now() * 1000)}.txt"
     pend.write_text(prompt, encoding="utf-8")
     log = open(d / "worker.log", "a", encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "--board", store.board, "_worker", name, str(pend)],
-        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
-    )
-    log.close()
+    argv = [sys.executable, os.path.abspath(__file__), "--board", store.board, "_worker", name, str(pend)]
+    # The worker writes its trace to worker.log; without this a Windows
+    # worker encodes it as the ANSI code page (GBK…) and dies on the first "…".
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    attempts = [spawn_flags(detached=True)]
+    if IS_WINDOWS:
+        # Leave the caller's job object too: agent harnesses often kill the
+        # whole job when the shell command that ran us returns.
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        attempts.insert(0, {"creationflags": attempts[0]["creationflags"] | breakaway})
+    try:
+        for i, kw in enumerate(attempts):
+            try:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                        close_fds=True, env=env, **kw)
+                break
+            except OSError:  # the job forbids breakaway: start inside it
+                if i == len(attempts) - 1:
+                    raise
+    finally:
+        log.close()
     rec = store.load(name)
     rec.update(state="running", pid=proc.pid, run_started_at=now(), last_error=None, unread=None)
     store.save(rec)
@@ -1903,17 +2190,18 @@ def launch_detached(store: Store, name: str, prompt: str) -> int:
 def make_worktree(cwd: str, board: str, name: str) -> tuple[str, dict[str, str]]:
     """t3code's delegate_task isolation:"worktree" — a separate checkout from HEAD."""
     try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
-                             text=True, check=True).stdout.strip()
-    except (subprocess.CalledProcessError, OSError):
+        out = run_text(["git", "-C", cwd, "rev-parse", "--show-toplevel"], timeout=30)
+        if out.returncode != 0:
+            raise OSError(out.stderr)
+        top = os.path.normpath(out.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
         die(f"--worktree needs a git repository; {cwd} is not one")
         raise AssertionError
     rel = os.path.relpath(cwd, top)
     path = crew_home() / "worktrees" / board / name
     branch = f"crew/{name}-{uuid.uuid4().hex[:6]}"
     path.parent.mkdir(parents=True, exist_ok=True)
-    out = subprocess.run(["git", "-C", top, "worktree", "add", "-b", branch, str(path), "HEAD"],
-                         capture_output=True, text=True)
+    out = run_text(["git", "-C", top, "worktree", "add", "-b", branch, str(path), "HEAD"], timeout=300)
     if out.returncode != 0:
         die(f"git worktree add failed: {out.stderr.strip()}")
     wcwd = str(path / rel) if rel != "." else str(path)
@@ -2039,7 +2327,7 @@ def _probe(spec: AgentSpec, launch: tuple[list[str], dict[str, str], str]) -> st
     cwd = str(crew_home())
     o = TurnOpts(cwd=cwd)
     if spec.protocol == "claude":
-        out = subprocess.run(argv0 + ["--version"], capture_output=True, text=True, timeout=30, env=child_env(spec))
+        out = run_text(argv0 + ["--version"], timeout=30, env=child_env(spec))
         if out.returncode != 0:
             raise CrewError(out.stderr.strip() or "claude --version failed")
         return f"{out.stdout.strip()} [{source}]"
@@ -2084,8 +2372,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         else:
             die(f"{spec.name} CLI not found. Install: {spec.install}")
     name = args.name or re.sub(r"[^A-Za-z0-9._-]+", "-", spec.name)[:64]
-    if not NAME_RE.match(name):
-        die(f"bad session name {name!r} (letters, digits, . _ -)")
+    if not valid_name(name):
+        die(f"bad session name {name!r} (letters, digits, . _ -; not a reserved Windows name like con/nul)")
     if store.exists(name):
         if not args.replace:
             rec = store.load(name)
@@ -2132,6 +2420,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def _dispatch(store: Store, name: str, prompt: str, args: argparse.Namespace) -> int:
+    (store.dir(name) / "cancel").unlink(missing_ok=True)  # a stale flag would cancel this turn at once
     if args.detach:
         pid = launch_detached(store, name, prompt)
         rec = store.load(name)
@@ -2280,21 +2569,28 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if rec.get("state") != "running" or not pid_alive(pid):
         print(f"[crew] {args.name} is not running.")
         return 0
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGINT)
-        for _ in range(30):
-            if not pid_alive(pid):
-                break
-            time.sleep(0.5)
-        if pid_alive(pid):
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    d = store.dir(args.name)
+    # A flag file, not a signal: it means the same on Windows and POSIX. The
+    # worker notices within a second, asks the agent to stop (session/cancel,
+    # turn/interrupt), records the turn and exits.
+    (d / "cancel").write_text(str(now()), encoding="utf-8")
+    for _ in range(60):
+        if not pid_alive(pid) or store.load(args.name).get("state") != "running":
+            break
+        time.sleep(0.5)
+    if pid_alive(pid) and store.load(args.name).get("state") == "running":
+        try:
+            child = int((d / "child.pid").read_text().strip())
+        except (OSError, ValueError):
+            child = None
+        kill_pid_tree(child)
+        kill_pid_tree(pid)
     rec = store.load(args.name)
     if rec.get("state") == "running":
         rec.update(state="failed", pid=None, last_error="cancelled")
         store.save(rec)
-    (store.dir(args.name) / "turn.lock").unlink(missing_ok=True)
+    for f in ("turn.lock", "cancel"):
+        (d / f).unlink(missing_ok=True)
     print(f"[crew] cancelled {args.name}. The conversation is kept; `send` continues it.")
     return 0
 
@@ -2304,9 +2600,8 @@ def _remove(store: Store, name: str, prune: bool) -> None:
     rec = json.loads((d / "session.json").read_text(encoding="utf-8")) if (d / "session.json").is_file() else {}
     wt = rec.get("worktree")
     if wt and prune:
-        subprocess.run(["git", "-C", wt["repo"], "worktree", "remove", "--force", wt["path"]], capture_output=True)
-    if d.is_dir():
-        shutil.rmtree(d)
+        run_text(["git", "-C", wt["repo"], "worktree", "remove", "--force", wt["path"]], timeout=120)
+    rmtree(d)
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
@@ -2458,8 +2753,43 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def utf8_stdio() -> None:
+    """Windows pipes default to the ANSI code page (GBK, cp1252…), which can't
+    encode crew's status glyphs or arbitrary agent output."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            enc = (stream.encoding or "").lower().replace("-", "").replace("_", "")
+            stream.reconfigure(encoding="utf-8" if enc != "utf8" else stream.encoding, errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def parse_args(parser: argparse.ArgumentParser, argv: list[str] | None) -> argparse.Namespace:
+    """parse_args that tolerates positionals after options on every Python.
+
+    Before 3.12, argparse binds an optional positional (`prompt`, nargs="?")
+    as soon as it sees the first positional, so in `new codex -n x "task"` the
+    task is left over as an unrecognized argument. Put leftovers where they go."""
+    args, extras = parser.parse_known_args(argv)
+    if not extras:
+        return args
+    stray = [e for e in extras if e.startswith("-") and e != "-"]
+    if stray:
+        parser.error(f"unrecognized arguments: {' '.join(stray)}")
+    if hasattr(args, "prompt"):
+        args.prompt = " ".join(([args.prompt] if args.prompt else []) + extras)
+        return args
+    for attr in ("names", "agents"):
+        if isinstance(getattr(args, attr, None), list):
+            getattr(args, attr).extend(extras)
+            return args
+    parser.error(f"unrecognized arguments: {' '.join(extras)}")
+    raise AssertionError
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    utf8_stdio()
+    args = parse_args(build_parser(), argv)
     if getattr(args, "quiet", None) is None:
         args.quiet = False
     try:

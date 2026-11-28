@@ -70,7 +70,8 @@ def read(repo: Path, rel: str) -> str:
 
 
 def git(repo: Path, *args: str) -> str:
-    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace")
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
@@ -188,6 +189,11 @@ def main() -> int:
     ap.add_argument("--catalog", default=str(CATALOG), help=argparse.SUPPRESS)
     args = ap.parse_args()
     catalog_path = Path(args.catalog)
+    for stream in (sys.stdout, sys.stderr):  # Windows pipes default to the ANSI code page
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     repo = Path(args.repo).expanduser()
     if not (repo / ANCHORS["drivers"]).is_file():

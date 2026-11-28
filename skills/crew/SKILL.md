@@ -28,7 +28,8 @@ python3 $C check             # handshake with every ready agent; no tokens spent
 python3 $C install gemini    # fetch a registry agent (binary / npm / uv), sha256-checked when given
 ```
 
-Python 3.9+, standard library only. Agents use their own sign-in. If `check` reports one as signed out, give the user
+Python 3.9+, standard library only; macOS, Linux and Windows. On Windows run `python` (or `py -3`) instead of
+`python3`. Agents use their own sign-in. If `check` reports one as signed out, give the user
 its login command (`codex login`, `claude auth login`, `grok login`, `agy acp --login`, …) to run once.
 
 ## Commands
@@ -158,7 +159,8 @@ narration. Under it come `[crew]` lines:
 | 3 | session busy |
 | 124 | `wait` timed out |
 
-`show <name> --trace` replays the trace. Everything lives under `~/.cache/crew/boards/<board>/<name>/`:
+`show <name> --trace` replays the trace. Everything lives under `~/.cache/crew/boards/<board>/<name>/`
+(Windows: `%LOCALAPPDATA%\crew\boards\…`; override with `CREW_HOME`):
 - `session.json` (state)
 - `turns.jsonl` (every prompt and answer)
 - `trace.log`
@@ -172,6 +174,20 @@ crew; `--board`/`CREW_BOARD` overrides it.
 Process start plus session resume costs about 0.5 s for Codex, 1 s for Claude, 1–2 s for Grok, and 3–10 s for agy (it
 unpacks a bundle every launch). The real cost is the work itself, from seconds to many minutes. The default limit is
 30 min per turn and 60 min per `wait`. Long jobs belong in `-d` + `wait`.
+
+## Windows
+
+- **What crew handles for you:**
+  - npm's `.cmd` launchers are unwrapped to the real `.exe`, or to `node <entry>.js`, the way t3code does it.
+  - Stopping an agent kills its whole process tree with `taskkill /T`.
+  - `cancel` works through a flag file, so it doesn't depend on POSIX signals.
+  - Output is always UTF-8, even when the console code page is GBK or cp1252.
+  - Prompts read from stdin or `--file` may be UTF-8 or the local code page.
+- **`-d` workers** start detached and try to leave the caller's job object. Some harnesses kill every process their
+  shell command started anyway. In that case `wait` reports `worker process exited unexpectedly (see …worker.log)`.
+  Then run the blocking form (`new`/`send` without `-d`) in the harness's own background mode, and read results with
+  `show <name>`.
+- **Session names** must be valid Windows file names, so `con`, `nul`, `com1` and the like are rejected.
 
 ## When things go wrong
 

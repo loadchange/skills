@@ -1,7 +1,11 @@
 # Wire protocols crew speaks
 
-Each one is newline-delimited JSON over the child's stdin/stdout. Stderr is drained and kept as a tail for error
-messages. Every child runs in its own process group, so cancel and cleanup kill the whole tree. The raw traffic of each
+Each one is newline-delimited UTF-8 JSON over the child's stdin/stdout. crew uses binary pipes and does its own
+framing, so Windows text mode can't rewrite `\n` as `\r\n`. Stderr is drained and kept as a tail for error
+messages. Every child runs in its own process group, so cleanup kills the whole tree: the group on POSIX, `taskkill /T /F` on
+Windows. `crew.py cancel` writes a `cancel` flag file in the session directory. The worker polls it, sends the agent's
+polite stop (`session/cancel` / `turn/interrupt` / SIGINT), records the turn and exits. If the worker does not exit
+within 30 s, cancel kills the worker and the agent tree by pid. The raw traffic of each
 turn is appended to `~/.cache/crew/boards/<board>/<name>/wire.log`:
 - `>>` sent
 - `<<` received
@@ -124,3 +128,5 @@ The prompt goes on stdin. Flags:
 - **Lost session**: "No conversation found with session ID" (in `result.errors`) means the session is gone. crew starts
   a new session with the history handed over.
 - **Root**: bypass mode is refused as root. Use `--mode edit`.
+- **After a cancelled turn**: resuming emits an extra, empty `result` first (`num_turns: 0`, no `terminal_reason`).
+  It closes the interrupted turn. crew skips it and waits for the real one.
